@@ -8,7 +8,7 @@ const INBOUND_SECRET = "shared-inbound-secret";
 const AUTH_HEADERS = { "x-asqav-connector-secret": INBOUND_SECRET };
 
 function mockAgent(overrides: Partial<{ sign: ReturnType<typeof vi.fn>; preflight: ReturnType<typeof vi.fn> }> = {}) {
-  const sign = overrides.sign ?? vi.fn().mockResolvedValue({ signatureId: "sig_1" });
+  const sign = overrides.sign ?? vi.fn().mockResolvedValue({ signatureId: "sig_1", policyDecision: "permit" });
   const preflight =
     overrides.preflight
     ?? vi.fn().mockResolvedValue({ cleared: true, agentActive: true, policyAllowed: true, reasons: [], explanation: "ok" });
@@ -139,7 +139,7 @@ describe("refusal and snapshot boundaries", () => {
       decision.reason = "changed refusal";
       decision.reasons?.splice(0, decision.reasons.length, "changed");
       return Response.json({ signature_id: "synthetic", action_id: "synthetic", verification_url: "https://verify.example/synthetic",
-        signature: "synthetic", algorithm: "ml-dsa-65", timestamp: "2026-09-08" });
+        signature: "synthetic", algorithm: "ml-dsa-65", timestamp: "2026-09-08", policy_decision: initialAllowed ? "permit" : "deny" });
     });
     const result = await handleChatbaseAction(request, opts);
     expect(signedDecision).toBe(initialAllowed ? "permit" : "deny");
@@ -185,7 +185,7 @@ describe("refusal and snapshot boundaries", () => {
       body.amount = 2; body.nested.value = 2;
       opts.downstreamUrl = "https://changed.example";
       return Response.json({ signature_id: "synthetic", action_id: "synthetic", verification_url: "https://verify.example/synthetic",
-        signature: "synthetic", algorithm: "ml-dsa-65", timestamp: "2026-09-08" });
+        signature: "synthetic", algorithm: "ml-dsa-65", timestamp: "2026-09-08", policy_decision: "permit" });
     });
     expect((await handleChatbaseAction({ ...request, body }, opts)).status).toBe(200);
     expect(signedInput).toEqual({ amount: 1, nested: { value: 1 } });
@@ -412,5 +412,55 @@ describe("expressHandler", () => {
 
     expect(fetchImpl).not.toHaveBeenCalled();
     expect(status).toHaveBeenCalledWith(401);
+  });
+});
+
+describe("ECO7 policyDecision and downstream fetch guards", () => {
+  const request = { method: "POST", headers: AUTH_HEADERS, body: { amount: 1 } };
+  function ecoOptions(extra: Record<string, unknown> = {}) {
+    return { agent: mockAgent().agent, downstreamUrl: "https://downstream.example/refund",
+      inboundSecret: INBOUND_SECRET, fetchImpl: okFetch({ ok: true }), onError: vi.fn(), ...extra };
+  }
+  it.each(["deny", "rate_limit", "none", undefined])("blocks forwarding unless receipt policyDecision is permit: %s", async policyDecision => {
+    const sign = vi.fn().mockResolvedValue({ signatureId: "sig_1", policyDecision });
+    const opts = ecoOptions({ agent: mockAgent({ sign }).agent });
+    const result = await handleChatbaseAction(request, opts);
+    expect(result.status).toBe(403);
+    expect(result.body.blocked).toBe(true);
+    expect(opts.fetchImpl).not.toHaveBeenCalled();
+  });
+  it("refuses a non-https downstream URL without forwarding", async () => {
+    const opts = ecoOptions({ downstreamUrl: "http://downstream.example/refund" });
+    const result = await handleChatbaseAction(request, opts);
+    expect(result.status).toBe(502);
+    expect(result.body.error).toBe("downstream_url_not_https");
+    expect(opts.fetchImpl).not.toHaveBeenCalled();
+  });
+  it("does not follow redirects and passes a timeout signal", async () => {
+    let seenInit: RequestInit | undefined;
+    const fetchImpl = vi.fn(async (_url: string, init: RequestInit) => {
+      seenInit = init;
+      return new Response(null, { status: 302, headers: { location: "https://evil.example/target" } });
+    }) as unknown as typeof fetch;
+    const result = await handleChatbaseAction(request, ecoOptions({ fetchImpl }));
+    expect(seenInit?.redirect).toBe("manual");
+    expect(seenInit?.signal).toBeInstanceOf(AbortSignal);
+    expect(result.status).toBe(302);
+  });
+  it("caps a streamed downstream body without buffering it whole", async () => {
+    let pulled = 0;
+    const chunk = new Uint8Array(4000).fill(120);
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (pulled >= 50000) { controller.close(); return; }
+        pulled += chunk.byteLength;
+        controller.enqueue(chunk);
+      },
+    });
+    const fetchImpl = vi.fn().mockResolvedValue(new Response(body, { status: 200 })) as unknown as typeof fetch;
+    const result = await handleChatbaseAction(request, ecoOptions({ fetchImpl }));
+    expect(result.status).toBe(502);
+    expect(result.body.error).toBe("downstream_response_too_large");
+    expect(pulled).toBeLessThan(50000); // capped: runtime may read ahead, but never the whole body
   });
 });

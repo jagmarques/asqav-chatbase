@@ -156,8 +156,39 @@ function snapshotInput(input: unknown): string {
   return text;
 }
 
+const MAX_DOWNSTREAM_BYTES = 20_000;
+const DOWNSTREAM_TIMEOUT_MS = 10_000;
+
+function tooLargeResponse(actionName: string): ChatbaseResponse {
+  return { status: 502, body: { blocked: false, error: "downstream_response_too_large", action: actionName } };
+}
+
 async function downstreamResponse(response: Response, actionName: string): Promise<ChatbaseResponse> {
-  const text = await response.text();
+  let text: string;
+  if (response.body?.getReader) {
+    // Stream with a hard byte cap: never buffer an unbounded downstream body.
+    const reader = response.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        if (total > MAX_DOWNSTREAM_BYTES) {
+          await reader.cancel().catch(() => undefined);
+          return tooLargeResponse(actionName);
+        }
+        chunks.push(value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    text = Buffer.concat(chunks).toString("utf8");
+  } else {
+    text = await response.text();
+    if (Buffer.byteLength(text, "utf8") > MAX_DOWNSTREAM_BYTES) return tooLargeResponse(actionName);
+  }
   let json: unknown;
   try {
     json = text ? JSON.parse(text) : {};
@@ -166,8 +197,8 @@ async function downstreamResponse(response: Response, actionName: string): Promi
   }
   const body = json !== null && typeof json === "object" && !Array.isArray(json)
     ? json as Record<string, unknown> : { data: json };
-  if (Buffer.byteLength(JSON.stringify(body), "utf8") > 20_000) {
-    return { status: 502, body: { blocked: false, error: "downstream_response_too_large", action: actionName } };
+  if (Buffer.byteLength(JSON.stringify(body), "utf8") > MAX_DOWNSTREAM_BYTES) {
+    return tooLargeResponse(actionName);
   }
   return { status: [204, 205, 304].includes(response.status) ? 200 : response.status, body };
 }
@@ -289,6 +320,13 @@ export async function handleChatbaseAction(
   const actionName = options.actionName ?? "chatbase_action";
   const actionType = `chatbase:action:${actionName}`;
   const fetchImpl = options.fetchImpl ?? fetch;
+  // Snapshot the downstream URL before any awaited call can mutate options.
+  const downstreamUrl = options.downstreamUrl;
+  let parsedDownstreamUrl: URL | null = null;
+  try { parsedDownstreamUrl = new URL(downstreamUrl); } catch { parsedDownstreamUrl = null; }
+  if (parsedDownstreamUrl?.protocol !== "https:") {
+    return { status: 502, body: { blocked: true, error: "downstream_url_not_https", action: actionName } };
+  }
 
   // Verify the inbound caller before any preflight, signing, or forward.
   //    An unverified caller is refused here and never reaches the downstream.
@@ -320,24 +358,34 @@ export async function handleChatbaseAction(
 
   // Sign the intended action. The receipt records what the agent tried,
   //    before the downstream runs.
+  let receiptPolicyDecision: string | undefined;
+  let signed = false;
   try {
-    await options.agent.sign({
+    const receipt = await options.agent.sign({
       actionType,
       context: { action_name: actionName, input: JSON.parse(bodyText) },
       policyDecision: pre.allowed ? "permit" : "deny",
       ...(pre.allowed ? {} : { reason: "policy_blocked" as const }),
     });
+    signed = true;
+    receiptPolicyDecision = receipt?.policyDecision;
   } catch (err) {
     reportError(options, err, actionName);
     if (options.failClosed !== false || !isTransportError(err)) {
       return blockedResponse(actionName, "signing failed");
     }
-    // fail-open: fall through and forward.
+    // fail-open: fall through and forward without a receipt.
   }
 
   // Block: refused action never reaches the downstream.
   if (!pre.allowed) {
     return blockedResponse(actionName, pre.reason);
+  }
+
+  // Forward only on an explicit permit receipt. A deny, rate_limit, none, or
+  // missing policyDecision blocks even when preflight allowed the action.
+  if (signed && receiptPolicyDecision !== "permit") {
+    return blockedResponse(actionName, "receipt did not permit forwarding");
   }
 
   // Allowed: forward to the real downstream and relay its JSON.
@@ -348,10 +396,12 @@ export async function handleChatbaseAction(
   const sendsBody = method.toUpperCase() !== "GET" && method.toUpperCase() !== "HEAD";
 
   try {
-    const downstreamRes = await fetchImpl(options.downstreamUrl, {
+    const downstreamRes = await fetchImpl(downstreamUrl, {
       method,
       headers,
       body: sendsBody ? bodyText : undefined,
+      redirect: "manual",
+      signal: AbortSignal.timeout(DOWNSTREAM_TIMEOUT_MS),
     });
     return await downstreamResponse(downstreamRes, actionName);
   } catch (err) {
